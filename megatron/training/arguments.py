@@ -78,6 +78,7 @@ def add_megatron_arguments(parser: argparse.ArgumentParser):
     parser = _add_one_logger_args(parser)
     parser = _add_inprocess_restart_args(parser)
     parser = _add_ft_package_args(parser)
+    parser = _add_torchft_args(parser)
     parser = _add_rerun_machine_args(parser)
     parser = _add_msc_args(parser)
     parser = _add_kitchen_quantization_arguments(parser)
@@ -327,6 +328,23 @@ def validate_args(args, defaults={}):
 
     total_model_size = args.tensor_model_parallel_size * args.pipeline_model_parallel_size * args.context_parallel_size
     args.data_parallel_size = args.world_size // total_model_size
+
+    if args.enable_torchft:
+        assert args.torchft_min_replicas >= 1, "--torchft-min-replicas must be >= 1"
+        assert args.torchft_timeout_seconds > 0, "--torchft-timeout-seconds must be > 0"
+        assert (
+            args.torchft_quorum_timeout_seconds > 0
+        ), "--torchft-quorum-timeout-seconds must be > 0"
+        assert (
+            args.torchft_connect_timeout_seconds > 0
+        ), "--torchft-connect-timeout-seconds must be > 0"
+        assert (
+            args.torchft_heartbeat_interval_ms > 0
+        ), "--torchft-heartbeat-interval-ms must be > 0"
+        if args.torchft_lighthouse is None:
+            assert (
+                os.environ.get("TORCHFT_LIGHTHOUSE") is not None
+            ), "--enable-torchft requires --torchft-lighthouse or TORCHFT_LIGHTHOUSE"
 
     if args.perform_rl_step:
         # ----------------------------------------------------------------
@@ -2199,6 +2217,136 @@ def _add_ft_package_args(parser):
                        'out-of-section timeouts. The first N iterations are excluded from '
                        'timeout monitoring as they can be significantly slower than steady-state. '
                        'Default: 5. Note: This feature is for Nvidia internal use only.')
+    return parser
+
+
+def _add_torchft_args(parser):
+    group = parser.add_argument_group(title='torchft')
+    group.add_argument(
+        '--enable-torchft',
+        action='store_true',
+        help='Enable experimental torchft integration for per-step replica-group fault tolerance.',
+    )
+    group.add_argument(
+        '--torchft-lighthouse',
+        type=str,
+        default=None,
+        help='Lighthouse server address, e.g. http://host:29510. If unset, TORCHFT_LIGHTHOUSE is used.',
+    )
+    group.add_argument(
+        '--torchft-replica-id',
+        type=str,
+        default=None,
+        help='Replica group id visible to lighthouse. If unset, TORCHFT_REPLICA_ID or REPLICA_GROUP_ID is used.',
+    )
+    group.add_argument(
+        '--torchft-min-replicas',
+        type=int,
+        default=1,
+        help='Minimum healthy replica groups required for a commit.',
+    )
+    group.add_argument(
+        '--torchft-timeout-seconds',
+        type=int,
+        default=60,
+        help='Default timeout in seconds for torchft manager operations.',
+    )
+    group.add_argument(
+        '--torchft-quorum-timeout-seconds',
+        type=int,
+        default=120,
+        help='Timeout in seconds for quorum formation.',
+    )
+    group.add_argument(
+        '--torchft-connect-timeout-seconds',
+        type=int,
+        default=60,
+        help='Timeout in seconds for manager/lighthouse RPC connect.',
+    )
+    group.add_argument(
+        '--torchft-heartbeat-interval-ms',
+        type=int,
+        default=100,
+        help='Heartbeat period to lighthouse in milliseconds.',
+    )
+    group.add_argument(
+        '--torchft-manager-port',
+        type=int,
+        default=0,
+        help='Per-replica manager listen port for rank0 (0 = auto assign).',
+    )
+    group.add_argument(
+        '--torchft-group-rank',
+        type=int,
+        default=None,
+        help='Override local rank within the replica group.',
+    )
+    group.add_argument(
+        '--torchft-group-world-size',
+        type=int,
+        default=None,
+        help='Override local world size within the replica group.',
+    )
+    group.add_argument(
+        '--torchft-store-addr',
+        type=str,
+        default=None,
+        help='Override TCPStore host used by torchft manager. Defaults to MASTER_ADDR.',
+    )
+    group.add_argument(
+        '--torchft-store-port',
+        type=int,
+        default=None,
+        help='Override TCPStore port used by torchft manager. Defaults to MASTER_PORT.',
+    )
+    group.add_argument(
+        '--torchft-process-group',
+        type=str,
+        default='auto',
+        choices=['auto', 'gloo', 'nccl', 'xccl'],
+        help='Process group backend used by torchft manager.',
+    )
+    group.add_argument(
+        '--torchft-checkpoint-transport',
+        type=str,
+        default='pg',
+        choices=['pg', 'http'],
+        help='Checkpoint transport used for live recovery.',
+    )
+    group.add_argument(
+        '--torchft-transport-device',
+        type=str,
+        default='auto',
+        choices=['auto', 'cpu', 'cuda', 'xpu'],
+        help='Staging device for PG checkpoint transport.',
+    )
+    group.add_argument(
+        '--torchft-sync-quorum',
+        action='store_true',
+        help='Run quorum synchronously instead of overlapping quorum with forward pass.',
+    )
+    group.add_argument(
+        '--torchft-disable-init-sync',
+        action='store_true',
+        help='Disable torchft step-0 sync when replicas start from identical initialization.',
+    )
+    group.add_argument(
+        '--torchft-shrink-only',
+        action='store_true',
+        help='Allow quorum to shrink only (no immediate scale-up heal) on step start.',
+    )
+    group.add_argument(
+        '--torchft-max-commit-failures',
+        type=int,
+        default=-1,
+        help='Maximum consecutive should_commit failures before abort (-1 means infinite retries).',
+    )
+    group.add_argument(
+        '--torchft-quorum-retries',
+        type=int,
+        default=0,
+        help='Retry count for quorum calls before surfacing an error.',
+    )
     return parser
 
 

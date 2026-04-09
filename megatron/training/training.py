@@ -253,6 +253,7 @@ from . import one_logger_utils
 from .dgrad_logging import enable_dgrad_logging, disable_dgrad_logging, save_dgrads
 
 from . import ft_integration
+from . import torchft_integration
 
 stimer = StragglerDetector()
 
@@ -903,6 +904,7 @@ def pretrain(
 
     args = get_args()
     timers = get_timers()
+    torchft_integration.setup()
 
     if args.fine_grained_activation_offloading:
         from megatron.core.pipeline_parallel.utils import (
@@ -1146,6 +1148,12 @@ def pretrain(
             build_train_valid_test_data_iterators(train_valid_test_dataset_provider)
         )
     timers('train/valid/test-data-iterators-setup').stop()
+    torchft_integration.register_training_state(
+        model=model,
+        optimizer=optimizer,
+        opt_param_scheduler=opt_param_scheduler,
+        train_data_iterator=train_data_iterator,
+    )
     print_datetime('after dataloaders are built')
     app_metrics['app_build_dataiters_finish_time'] = one_logger_utils.get_timestamp_in_ms()
 
@@ -1267,8 +1275,10 @@ def pretrain(
         wandb_writer.finish()
 
     ft_integration.on_checkpointing_start()
+    torchft_integration.on_checkpointing_start()
     maybe_finalize_async_save(blocking=True, terminate=True)
     ft_integration.on_checkpointing_end(is_async_finalization=True)
+    torchft_integration.on_checkpointing_end()
 
     one_logger and one_logger.log_metrics(
         {'app_finish_time': one_logger_utils.get_timestamp_in_ms()}
@@ -1278,6 +1288,7 @@ def pretrain(
         rl_utils.rl_inference_interface_shutdown()
 
     ft_integration.shutdown()
+    torchft_integration.shutdown()
     one_logger_utils.finish()
 
 
@@ -1771,6 +1782,8 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     save_wgrads_in_this_iteration = (args.save_wgrads_interval is not None and
                                      (iteration + 1) % args.save_wgrads_interval == 0)
     while rerun_state_machine.should_run_forward_backward(data_iterator):
+        torchft_integration.on_training_step_start()
+
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
@@ -1860,7 +1873,14 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     # Update parameters.
 
     timers('optimizer', log_level=1).start(barrier=args.barrier_with_L1_time)
-    update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+    should_commit = torchft_integration.should_commit_optimizer_step()
+    if should_commit:
+        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+    else:
+        update_successful, grad_norm, num_zeros_in_grad = (False, None, None)
+        print_rank_0(
+            f"TorchFT: skipped optimizer step at iteration {iteration} because quorum did not commit."
+        )
 
     # get max attention logit for logging and run clip_qk()
     # Part of MuonClip Optimizer step
@@ -2885,8 +2905,10 @@ def train(
                 nsys_nvtx_context.__enter__()
 
         ft_integration.on_checkpointing_start()
+        torchft_integration.on_checkpointing_start()
         maybe_finalize_async_save(blocking=False)
         ft_integration.on_checkpointing_end(is_async_finalization=True)
+        torchft_integration.on_checkpointing_end()
         # Update the timeout for all process groups after initialization
         # We update the timeout after the first successful iteration,
         # which takes longer than others usually
@@ -2991,18 +3013,29 @@ def train(
             max_attention_logit = None
         else:
             ft_integration.on_training_step_start()
-            (
-                loss_dict,
-                skipped_iter,
-                should_checkpoint,
-                should_exit,
-                exit_code,
-                grad_norm,
-                num_zeros_in_grad,
-                max_attention_logit,
-            ) = train_step(
-                forward_step_func, train_data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=iteration
-            )
+            try:
+                (
+                    loss_dict,
+                    skipped_iter,
+                    should_checkpoint,
+                    should_exit,
+                    exit_code,
+                    grad_norm,
+                    num_zeros_in_grad,
+                    max_attention_logit,
+                ) = train_step(
+                    forward_step_func,
+                    train_data_iterator,
+                    model,
+                    optimizer,
+                    opt_param_scheduler,
+                    config,
+                    forward_backward_func,
+                    iteration=iteration,
+                )
+            except Exception as exc:
+                torchft_integration.report_error(exc)
+                raise
             ft_integration.on_training_step_end()
         if should_checkpoint:
             save_checkpoint_and_time(
@@ -3225,10 +3258,12 @@ def train(
         disable_forward_pre_hook(model)
 
     ft_integration.on_checkpointing_start()
+    torchft_integration.on_checkpointing_start()
     # This will finalize all unfinalized async request and terminate
     # a persistent async worker if persistent ckpt worker is enabled
     maybe_finalize_async_save(blocking=True, terminate=True)
     ft_integration.on_checkpointing_end(is_async_finalization=True)
+    torchft_integration.on_checkpointing_end()
 
     if args.log_energy:
         energy_monitor.lap()
@@ -3242,6 +3277,7 @@ def train(
         if wandb_writer:
             wandb_writer.finish()
         ft_integration.shutdown()
+        torchft_integration.shutdown()
         one_logger_utils.finish()
         if args.perform_rl_step:
             rl_utils.rl_inference_interface_shutdown()
