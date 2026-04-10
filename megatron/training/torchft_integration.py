@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import socket
+import time
 from datetime import timedelta
 from typing import Any, Optional
 
@@ -22,12 +23,69 @@ from .utils import print_rank_0, unwrap_model
 _GLOBAL_TORCHFT_MANAGER = None
 _STATE_DICT_REGISTERED = False
 _STATE_DICT_LOCK_HELD = False
+_INITIAL_QUORUM_READY = False
 
 
 def get_manager() -> Optional[Any]:
     """Return active torchft manager (or None when disabled)."""
 
     return _GLOBAL_TORCHFT_MANAGER
+
+
+def _semi_sync_method() -> str:
+    args = get_args()
+    return getattr(args, "torchft_semi_sync_method", "none")
+
+
+def is_local_sgd_enabled() -> bool:
+    return get_manager() is not None and _semi_sync_method() == "local_sgd"
+
+
+def use_torchft_grad_allreduce() -> bool:
+    """Whether gradient allreduce should route through torchft manager."""
+    manager = get_manager()
+    if manager is None:
+        return False
+    # LocalSGD mode keeps per-step updates local and performs FT sync every N steps.
+    return not is_local_sgd_enabled()
+
+
+def _ensure_initial_replicas_ready() -> None:
+    """Block training start until initial participant target is reached."""
+    manager = get_manager()
+    if manager is None:
+        return
+
+    args = get_args()
+    required = max(1, int(getattr(args, "torchft_initial_min_replicas", 1)))
+    if required <= 1:
+        return
+
+    global _INITIAL_QUORUM_READY
+    if _INITIAL_QUORUM_READY:
+        return
+
+    deadline = time.time() + max(1, int(getattr(args, "torchft_initial_wait_seconds", 300)))
+    poll = max(0.1, float(getattr(args, "torchft_initial_poll_seconds", 1.0)))
+    shrink_only = getattr(args, "torchft_shrink_only", False)
+
+    while True:
+        manager.start_quorum(shrink_only=shrink_only)
+        manager.wait_quorum()
+        participants = manager.num_participants()
+        if participants >= required:
+            _INITIAL_QUORUM_READY = True
+            print_rank_0(
+                f"TorchFT: startup barrier satisfied with participants={participants} (required={required})."
+            )
+            return
+
+        if time.time() >= deadline:
+            raise RuntimeError(
+                "TorchFT startup barrier timed out: "
+                f"participants={participants}, required={required}"
+            )
+        time.sleep(poll)
 
 
 def is_enabled() -> bool:
@@ -219,7 +277,9 @@ def setup() -> None:
         "TorchFT: initialized "
         f"(replica_id={_resolve_replica_id()}, "
         f"group_rank={rank}, group_world_size={world_size}, "
-        f"min_replicas={args.torchft_min_replicas})"
+        f"min_replicas={args.torchft_min_replicas}, "
+        f"semi_sync={_semi_sync_method()}, "
+        f"sync_every={getattr(args, 'torchft_sync_every', 1)})"
     )
 
 
@@ -294,6 +354,8 @@ def register_training_state(
         ):
             if key in recovered_args:
                 setattr(args, key, recovered_args[key])
+        if "iteration" in recovered_args:
+            args.curr_iteration = recovered_args["iteration"]
 
         _load_iterator_state(train_data_iterator, state_dict.get("train_data_iterator"))
 
@@ -311,6 +373,11 @@ def on_training_step_start() -> None:
     if manager is None:
         return
 
+    _ensure_initial_replicas_ready()
+
+    if is_local_sgd_enabled():
+        return
+
     args = get_args()
     manager.start_quorum(shrink_only=args.torchft_shrink_only)
 
@@ -319,7 +386,85 @@ def should_commit_optimizer_step() -> bool:
     manager = get_manager()
     if manager is None:
         return True
+    if is_local_sgd_enabled():
+        # In LocalSGD mode, local optimizer updates are always applied.
+        # Cross-replica FT commit is evaluated only at sync boundaries.
+        return True
     return manager.should_commit()
+
+
+def on_optimizer_step_end(
+    model: Any,
+    update_successful: bool,
+    iteration: Optional[int] = None,
+) -> None:
+    """Run post-step FT logic (LocalSGD periodic parameter sync)."""
+
+    manager = get_manager()
+    if manager is None or not is_local_sgd_enabled() or not update_successful:
+        return
+
+    args = get_args()
+    sync_every = max(1, getattr(args, "torchft_sync_every", 1))
+    step = (iteration + 1) if iteration is not None else (args.iteration + 1)
+    if step % sync_every != 0:
+        return
+
+    try:
+        manager.start_quorum(shrink_only=args.torchft_shrink_only)
+        manager.wait_quorum()
+
+        buckets: dict[tuple[torch.dtype, torch.device], list[torch.Tensor]] = {}
+        for model_chunk in unwrap_model(model):
+            for param in model_chunk.parameters():
+                tensor = param.data
+                if (not param.requires_grad) or (not torch.is_tensor(tensor)):
+                    continue
+                if not (tensor.is_floating_point() or tensor.is_complex()):
+                    continue
+                key = (tensor.dtype, tensor.device)
+                if key not in buckets:
+                    buckets[key] = []
+                buckets[key].append(tensor)
+
+        if not buckets:
+            return
+
+        pending: list[tuple[list[torch.Tensor], torch.Tensor, Any]] = []
+        for tensors in buckets.values():
+            # Flatten per-(dtype, device) tensor lists to reduce per-parameter
+            # allreduce overhead in LocalSGD periodic sync.
+            flat = torch._utils._flatten_dense_tensors([t.detach() for t in tensors]).contiguous()
+            work = manager.allreduce(flat, reduce_op=torch.distributed.ReduceOp.AVG)
+            pending.append((tensors, flat, work))
+
+        for _, _, work in pending:
+            work.wait()
+
+        if manager.should_commit():
+            # Hold write lock only for the actual in-place model update so recovery
+            # checkpoints are not blocked by a long-running sync path.
+            manager.disallow_state_dict_read()
+            try:
+                with torch.no_grad():
+                    for tensors, flat, _ in pending:
+                        averaged_tensors = torch._utils._unflatten_dense_tensors(flat, tensors)
+                        for target, averaged in zip(tensors, averaged_tensors):
+                            target.copy_(averaged)
+            finally:
+                manager.allow_state_dict_read()
+            print_rank_0(
+                f"TorchFT local_sgd: committed cross-replica parameter sync at step {step}."
+            )
+        else:
+            print_rank_0(
+                f"TorchFT local_sgd: skipped cross-replica parameter sync at step {step}."
+            )
+    except Exception as exc:
+        manager.report_error(exc)
+        print_rank_0(
+            f"TorchFT local_sgd: sync failed at step {step}; continuing with local weights ({exc})."
+        )
 
 
 def report_error(exc: Exception) -> None:
@@ -354,6 +499,7 @@ def shutdown() -> None:
     global _GLOBAL_TORCHFT_MANAGER
     global _STATE_DICT_REGISTERED
     global _STATE_DICT_LOCK_HELD
+    global _INITIAL_QUORUM_READY
     manager = get_manager()
     if manager is None:
         return
@@ -363,4 +509,5 @@ def shutdown() -> None:
     _GLOBAL_TORCHFT_MANAGER = None
     _STATE_DICT_REGISTERED = False
     _STATE_DICT_LOCK_HELD = False
+    _INITIAL_QUORUM_READY = False
     print_rank_0("TorchFT: shutdown complete.")

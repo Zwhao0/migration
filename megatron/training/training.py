@@ -1859,7 +1859,7 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
 
     should_checkpoint, should_exit, exit_code = rerun_state_machine.should_checkpoint_and_exit()
     if should_exit:
-        return {}, True, should_checkpoint, should_exit, exit_code, None, None, 0
+        return {}, True, should_checkpoint, should_exit, exit_code, None, None, 0, True
 
     # Empty unused memory.
     if args.empty_unused_memory_level >= 1:
@@ -1881,6 +1881,11 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         print_rank_0(
             f"TorchFT: skipped optimizer step at iteration {iteration} because quorum did not commit."
         )
+    torchft_integration.on_optimizer_step_end(
+        model=model,
+        update_successful=update_successful,
+        iteration=iteration,
+    )
 
     # get max attention logit for logging and run clip_qk()
     # Part of MuonClip Optimizer step
@@ -1946,8 +1951,19 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
             grad_norm,
             num_zeros_in_grad,
             log_max_attention_logit,
+            should_commit,
         )
-    return {}, skipped_iter, should_checkpoint, should_exit, exit_code, grad_norm, num_zeros_in_grad, log_max_attention_logit
+    return (
+        {},
+        skipped_iter,
+        should_checkpoint,
+        should_exit,
+        exit_code,
+        grad_norm,
+        num_zeros_in_grad,
+        log_max_attention_logit,
+        should_commit,
+    )
 
 
 def training_log(
@@ -2971,6 +2987,7 @@ def train(
             if iteration == start_iteration:
                 start_iteration = iteration + 1
             iteration += 1
+            args.iteration = iteration
             batch_size = (
                 mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
             )
@@ -3011,6 +3028,7 @@ def train(
             grad_norm = 0.0
             num_zeros_in_grad = 0
             max_attention_logit = None
+            should_commit = True
         else:
             ft_integration.on_training_step_start()
             try:
@@ -3023,6 +3041,7 @@ def train(
                     grad_norm,
                     num_zeros_in_grad,
                     max_attention_logit,
+                    should_commit,
                 ) = train_step(
                     forward_step_func,
                     train_data_iterator,
@@ -3037,6 +3056,17 @@ def train(
                 torchft_integration.report_error(exc)
                 raise
             ft_integration.on_training_step_end()
+
+        if args.enable_torchft and args.iteration > iteration:
+            recovered_iteration = args.iteration
+            print_rank_0(
+                "TorchFT: synchronized local loop iteration "
+                f"from {iteration} to recovered {recovered_iteration}."
+            )
+            iteration = recovered_iteration
+            if rerun_state_machine.current_iteration < recovered_iteration:
+                rerun_state_machine.current_iteration = recovered_iteration
+
         if should_checkpoint:
             save_checkpoint_and_time(
                 iteration,
@@ -3053,7 +3083,7 @@ def train(
         # Enable forward pre-hooks after first set of forward and backward passes.
         # When running in fp16, skip all NaN iterations until steady-state loss scaling value
         # is reached.
-        if iteration == start_iteration:
+        if iteration == start_iteration and (not args.enable_torchft or should_commit):
             if skipped_iter:
                 # Only enable forward pre-hook after a training step has successfully run. Relevant
                 # for fp16 codepath where first XX iterations are skipped until steady-state loss
@@ -3077,7 +3107,15 @@ def train(
                         ), "CUDA Graph capture should have been finished."
                         cuda_graph_helper.cuda_graph_set_manual_hooks()
 
+        if args.enable_torchft and not should_commit:
+            print_rank_0(
+                f"TorchFT: not advancing Megatron iteration {iteration} "
+                "because quorum did not commit."
+            )
+            continue
+
         iteration += 1
+        args.iteration = iteration
 
         # If requested, manually register FSDP communication buffers after a short warmup.
         if (

@@ -345,6 +345,13 @@ def validate_args(args, defaults={}):
             assert (
                 os.environ.get("TORCHFT_LIGHTHOUSE") is not None
             ), "--enable-torchft requires --torchft-lighthouse or TORCHFT_LIGHTHOUSE"
+        if args.torchft_semi_sync_method != 'none':
+            assert (
+                args.torchft_sync_every >= 1
+            ), "--torchft-sync-every must be >= 1 when semi-sync is enabled"
+            assert (
+                args.torchft_semi_sync_method == 'local_sgd'
+            ), "--torchft-semi-sync-method currently supports only local_sgd"
 
     if args.perform_rl_step:
         # ----------------------------------------------------------------
@@ -2346,6 +2353,37 @@ def _add_torchft_args(parser):
         type=int,
         default=0,
         help='Retry count for quorum calls before surfacing an error.',
+    )
+    group.add_argument(
+        '--torchft-initial-min-replicas',
+        type=int,
+        default=1,
+        help='Required participant count before the first training step begins (startup barrier only).',
+    )
+    group.add_argument(
+        '--torchft-initial-wait-seconds',
+        type=int,
+        default=300,
+        help='Timeout for startup barrier waiting for initial replicas.',
+    )
+    group.add_argument(
+        '--torchft-initial-poll-seconds',
+        type=float,
+        default=1.0,
+        help='Polling interval in seconds for startup barrier.',
+    )
+    group.add_argument(
+        '--torchft-semi-sync-method',
+        type=str,
+        default='none',
+        choices=['none', 'local_sgd'],
+        help='Semi-sync method for cross-replica synchronization. local_sgd syncs model parameters every N optimizer updates.',
+    )
+    group.add_argument(
+        '--torchft-sync-every',
+        type=int,
+        default=1,
+        help='Semi-sync interval (in successful optimizer steps). Used when --torchft-semi-sync-method=local_sgd.',
     )
     return parser
 
