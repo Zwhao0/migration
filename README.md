@@ -21,6 +21,17 @@ This repository contains two components: **Megatron-LM** and **Megatron Core**.
 
 **[Megatron Bridge](https://github.com/NVIDIA-NeMo/Megatron-Bridge)** provides bidirectional Hugging Face ↔ Megatron checkpoint conversion with production-ready recipes.
 
+## TorchFT FT-DDP Repro (2 Servers, This Fork)
+
+This fork includes a Megatron + TorchFT fault-tolerant data parallel integration validated on two 1-GPU servers.
+
+- Full guide (environment setup, run, fault injection, recovery, observability, expected behavior):
+  [`docs/discussions/torchft_ftddp_repro_2servers_20260411.md`](docs/discussions/torchft_ftddp_repro_2servers_20260411.md)
+- Stable rollback branch:
+  `codex/ft-snapshot-20260410`
+- Current development branch:
+  `codex/ft-next-20260410`
+
 ## Getting Started
 
 **Install from PyPI:**

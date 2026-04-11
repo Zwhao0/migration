@@ -2,7 +2,7 @@
 
 """Dataloaders."""
 
-
+import os
 import random
 
 import numpy as np
@@ -14,6 +14,34 @@ from megatron.core.datasets.utils import Split
 
 from megatron.training import get_args
 from megatron.training.dist_signal_handler import DistributedSignalHandler
+
+
+def _resolve_torchft_global_dp_view(args, dp_rank, dp_size):
+    """Map local DP view to FT-DDP global view across replica groups.
+
+    torchft Fault-Tolerant DDP shards data across replica groups with:
+      global_rank = group_rank + num_replicas * replica_rank
+      global_size = num_replicas * num_replica_groups
+    """
+
+    if not getattr(args, "enable_torchft", False):
+        return dp_rank, dp_size, False, None
+
+    num_replica_groups = int(os.environ.get("NUM_REPLICA_GROUPS", "1"))
+    if num_replica_groups <= 1:
+        return dp_rank, dp_size, False, None
+
+    replica_rank = int(os.environ.get("REPLICA_GROUP_ID", "0"))
+    global_rank = dp_rank + dp_size * replica_rank
+    global_size = dp_size * num_replica_groups
+
+    debug = (
+        f"TorchFT FT-DDP data sharding enabled: "
+        f"replica_rank={replica_rank}/{num_replica_groups}, "
+        f"local_dp_rank={dp_rank}/{dp_size}, "
+        f"global_dp_rank={global_rank}/{global_size}"
+    )
+    return global_rank, global_size, True, debug
 
 
 def build_pretraining_data_loader(dataset, consumed_samples):
@@ -30,13 +58,23 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     else:
         split = None
 
+    dp_rank = mpu.get_data_parallel_rank()
+    dp_size = mpu.get_data_parallel_world_size()
+    dp_rank, dp_size, using_torchft_global_dp, dp_debug = _resolve_torchft_global_dp_view(
+        args=args,
+        dp_rank=dp_rank,
+        dp_size=dp_size,
+    )
+    if using_torchft_global_dp and dp_debug is not None:
+        print(dp_debug, flush=True)
+
     if split == Split.valid and args.full_validation:
         batch_sampler = MegatronPretrainingSampler(
             total_samples=len(dataset),
             consumed_samples=0,
             micro_batch_size=args.micro_batch_size,
-            data_parallel_rank=mpu.get_data_parallel_rank(),
-            data_parallel_size=mpu.get_data_parallel_world_size(),
+            data_parallel_rank=dp_rank,
+            data_parallel_size=dp_size,
         )
     elif args.dataloader_type == 'single':
         if args.hybrid_context_parallel:
@@ -45,24 +83,24 @@ def build_pretraining_data_loader(dataset, consumed_samples):
                 consumed_samples=consumed_samples,
                 micro_batch_size=args.micro_batch_size,
                 global_batch_size=args.global_batch_size,
-                data_parallel_rank=mpu.get_data_parallel_rank(),
-                data_parallel_size=mpu.get_data_parallel_world_size())
+                data_parallel_rank=dp_rank,
+                data_parallel_size=dp_size)
         else:
             # Megatron sampler
             batch_sampler = MegatronPretrainingSampler(
                 total_samples=len(dataset),
                 consumed_samples=consumed_samples,
                 micro_batch_size=args.micro_batch_size,
-                data_parallel_rank=mpu.get_data_parallel_rank(),
-                data_parallel_size=mpu.get_data_parallel_world_size())
+                data_parallel_rank=dp_rank,
+                data_parallel_size=dp_size)
     elif args.dataloader_type == 'cyclic':
         batch_sampler = MegatronPretrainingRandomSampler(
             dataset,
             total_samples=len(dataset),
             consumed_samples=consumed_samples,
             micro_batch_size=args.micro_batch_size,
-            data_parallel_rank=mpu.get_data_parallel_rank(),
-            data_parallel_size=mpu.get_data_parallel_world_size(),
+            data_parallel_rank=dp_rank,
+            data_parallel_size=dp_size,
             data_sharding=args.data_sharding,
         )
     elif args.dataloader_type == "external":

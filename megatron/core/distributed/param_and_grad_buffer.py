@@ -155,6 +155,19 @@ class _LayerwiseAllGatherHandle:
         self.handles = None
 
 
+class _TorchftAllReduceHandle:
+    """Handle wrapper for torchft allreduce work objects."""
+
+    def __init__(self, works):
+        self.works = works
+
+    def wait(self):
+        if self.works:
+            for work in self.works:
+                work.wait()
+        self.works = None
+
+
 class _ParamAndGradBucketGroup:
     """
     Put multiple buckets into a group so that their communications can be aggregated together.
@@ -555,14 +568,43 @@ class _ParamAndGradBucketGroup:
 
         # gradient_scaling_factor already takes into account whether we are computing
         # an average or sum in the data-parallel collective.
-        for bucket in self.buckets:
-            if bucket.gradient_scaling_factor != 1.0:
-                bucket.grad_data *= bucket.gradient_scaling_factor
+        # When torchft is enabled, defer scaling policy to torchft.Manager.allreduce
+        # (which follows active quorum membership) instead of static dp world size.
+        torchft_manager = None
+        if not self.ddp_config.use_distributed_optimizer:
+            try:
+                from megatron.training import torchft_integration
+
+                if torchft_integration.use_torchft_grad_allreduce():
+                    torchft_manager = torchft_integration.get_manager()
+            except Exception:
+                torchft_manager = None
+
+        use_torchft_allreduce = torchft_manager is not None
+
+        if not use_torchft_allreduce:
+            for bucket in self.buckets:
+                if bucket.gradient_scaling_factor != 1.0:
+                    bucket.grad_data *= bucket.gradient_scaling_factor
 
         # Decide reduce_op.
         reduce_op = torch.distributed.ReduceOp.SUM
         if self.ddp_config.average_in_collective:
             reduce_op = torch.distributed.ReduceOp.AVG
+
+        if use_torchft_allreduce:
+            # Use torchft fault-tolerant allreduce for data-parallel gradient sync.
+            # This matches torchft's DDP comm_hook behavior and allows recovery path
+            # to reconfigure communication instead of hard-failing static NCCL groups.
+            works = []
+            for bucket in self.buckets:
+                work = torchft_manager.allreduce(
+                    bucket.grad_data,
+                    reduce_op=reduce_op,
+                )
+                works.append(work)
+            self.grad_reduce_handle = _TorchftAllReduceHandle(works)
+            return
 
         # We use the following stream synchronization for the gradient reduction
         # within and across DistOpt instances.
@@ -685,6 +727,9 @@ class _ParamAndGradBucketGroup:
         # If overlap_grad_reduce is False, start (and finish) synchronous communication call here.
         if not self.ddp_config.overlap_grad_reduce:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
+            if self.grad_reduce_handle is not None:
+                self.grad_reduce_handle.wait()
+                self.grad_reduce_handle = None
             self._copy_back_extra_main_grads()
             return
         # If first batch, start asynchronous communication here. register_grad_ready() launches
