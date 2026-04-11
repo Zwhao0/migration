@@ -1031,6 +1031,7 @@ def pretrain(
     model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
         model_provider, model_type, checkpointing_context=checkpointing_context
     )
+    optimizer = torchft_integration.maybe_wrap_optimizer(optimizer)
 
     timers('model-and-optimizer-setup').stop()
     print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
@@ -1873,14 +1874,22 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     # Update parameters.
 
     timers('optimizer', log_level=1).start(barrier=args.barrier_with_L1_time)
-    should_commit = torchft_integration.should_commit_optimizer_step()
-    if should_commit:
+    if torchft_integration.optimizer_wrapper_enabled():
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        should_commit = torchft_integration.get_optimizer_should_commit(optimizer)
+        if not should_commit:
+            print_rank_0(
+                f"TorchFT: skipped optimizer step at iteration {iteration} because quorum did not commit."
+            )
     else:
-        update_successful, grad_norm, num_zeros_in_grad = (False, None, None)
-        print_rank_0(
-            f"TorchFT: skipped optimizer step at iteration {iteration} because quorum did not commit."
-        )
+        should_commit = torchft_integration.should_commit_optimizer_step()
+        if should_commit:
+            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        else:
+            update_successful, grad_norm, num_zeros_in_grad = (False, None, None)
+            print_rank_0(
+                f"TorchFT: skipped optimizer step at iteration {iteration} because quorum did not commit."
+            )
     torchft_integration.on_optimizer_step_end(
         model=model,
         update_successful=update_successful,

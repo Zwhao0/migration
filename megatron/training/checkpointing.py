@@ -519,6 +519,15 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler, num_floati
     ft_integration.on_checkpointing_start()
     torchft_integration.on_checkpointing_start()
 
+    if args.enable_torchft and not torchft_integration.should_save_full_checkpoint():
+        print_rank_0(
+            f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')}] "
+            f"TorchFT: skipping full checkpoint at iteration {iteration:7d} on non-participating replica."
+        )
+        ft_integration.on_checkpointing_end(is_async_finalization=False)
+        torchft_integration.on_checkpointing_end()
+        return
+
     # Only rank zero of the data parallel writes to the disk.
     model = unwrap_model(model)
 

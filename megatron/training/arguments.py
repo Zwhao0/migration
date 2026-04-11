@@ -2385,6 +2385,22 @@ def _add_torchft_args(parser):
         default=1,
         help='Semi-sync interval (in successful optimizer steps). Used when --torchft-semi-sync-method=local_sgd.',
     )
+    group.add_argument(
+        '--torchft-wrap-optimizer',
+        action='store_true',
+        help='Route optimizer zero_grad/step through TorchFT optimizer wrapper semantics (strict FT-DDP path).',
+    )
+    group.add_argument(
+        '--torchft-disable-step-data-checkpoint',
+        action='store_true',
+        help='Disable per-step TorchFT local dataloader state checkpoint persistence.',
+    )
+    group.add_argument(
+        '--torchft-step-data-checkpoint-dir',
+        type=str,
+        default='/tmp/torchft-step-data',
+        help='Directory used by TorchFT per-step local dataloader checkpoints.',
+    )
     return parser
 
 
