@@ -1,0 +1,27 @@
+﻿name: torchft_py310
+channels:
+  - nvidia
+  - pytorch
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - cmake
+  - ninja
+  - git
+  - wget
+  - curl
+  - psutil
+  - numpy
+  - pyyaml
+  - setuptools
+  - wheel
+  - pip:
+      - paramiko==3.4.0
+      - requests==2.32.3
+      - grpcio>=1.60
+      - protobuf>=4.25
+      - packaging
+      - sentencepiece
+      - transformers>=4.40
