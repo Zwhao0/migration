@@ -1,0 +1,84 @@
+{
+  "nodes": {
+    "server1": {
+      "host": "PUBLIC_OR_PRIVATE_HOST_1",
+      "port": 22,
+      "user": "ubuntu",
+      "password_env": "S1_PASS",
+      "internal_ip": "10.0.0.1",
+      "master_port": 31031,
+      "manager_port": 31000,
+      "replica_id": 0
+    },
+    "server2": {
+      "host": "PUBLIC_OR_PRIVATE_HOST_2",
+      "port": 22,
+      "user": "ubuntu",
+      "password_env": "S2_PASS",
+      "internal_ip": "10.0.0.2",
+      "master_port": 31032,
+      "manager_port": 31001,
+      "replica_id": 1
+    },
+    "server11": {
+      "host": "PUBLIC_OR_PRIVATE_HOST_11",
+      "port": 22,
+      "user": "ubuntu",
+      "password_env": "S11_PASS",
+      "internal_ip": "10.0.0.11",
+      "master_port": 31033,
+      "manager_port": 31003,
+      "replica_id": 0
+    }
+  },
+  "active_pair": [
+    "server1",
+    "server2"
+  ],
+  "standby_pool": [
+    "server11"
+  ],
+  "lighthouse": {
+    "node": "server1",
+    "bind": "[::]:29510",
+    "min_replicas": 1,
+    "quorum_tick_ms": 300,
+    "join_timeout_ms": 10000,
+    "heartbeat_timeout_ms": 1000
+  },
+  "training": {
+    "workdir": "/home/ubuntu/migration",
+    "conda_activate": "source ~/anaconda3/etc/profile.d/conda.sh; conda activate torchft_py310",
+    "entry_script": "pretrain_gpt.py",
+    "cuda_visible_devices": "0",
+    "common_args": [
+      "--mock-data",
+      "--tokenizer-type NullTokenizer",
+      "--vocab-size 50304",
+      "--num-layers 8",
+      "--hidden-size 768",
+      "--num-attention-heads 12",
+      "--seq-length 512",
+      "--max-position-embeddings 512",
+      "--micro-batch-size 1",
+      "--global-batch-size 8",
+      "--train-iters 2200",
+      "--lr 0.0001",
+      "--min-lr 0.0001",
+      "--lr-decay-style constant",
+      "--log-interval 50",
+      "--bf16",
+      "--save-interval 80000",
+      "--eval-iters 0",
+      "--eval-interval 100",
+      "--tensor-model-parallel-size 1",
+      "--pipeline-model-parallel-size 1",
+      "--transformer-impl local",
+      "--no-persist-layer-norm",
+      "--no-masked-softmax-fusion",
+      "--no-bias-gelu-fusion",
+      "--no-bias-dropout-fusion",
+      "--no-gradient-accumulation-fusion"
+    ]
+  }
+}

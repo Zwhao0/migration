@@ -1,0 +1,3 @@
+paramiko>=3.4.0
+# Optional: etcd backend
+# etcd3>=0.12.0
